@@ -45,6 +45,19 @@ public class SampleA : MonoBehaviour
         // the coroutine entry is recorded under the state-machine type name ("<Co>d__N"),
         // not under Sample, so it will not appear above.
 
+        // NOTE:
+        // Only logs with context are recorded per instance.
+        // Each SampleB instance keeps its own history even though they share the class history.
+
+        builder.AppendLine($"--- {name} ({nameof(SampleA)}) instance history ---");
+        BuildLogs(DebugLogRecorder.GetHistory(this), builder);
+
+        foreach (var sampleB in FindObjectsByType<SampleB>())
+        {
+            builder.AppendLine($"--- {sampleB.name} ({nameof(SampleB)}) instance history ---");
+            BuildLogs(DebugLogRecorder.GetHistory(sampleB), builder);
+        }
+
         DebugLogRecorder.LogWithoutRecording(builder.ToString(), this);
     }
 

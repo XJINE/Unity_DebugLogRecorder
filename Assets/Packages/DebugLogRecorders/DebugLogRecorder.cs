@@ -7,35 +7,77 @@ using Debug = UnityEngine.Debug;
 using UnityEditor;
 #endif
 
+// NOTE:
+// GetInstanceID() is obsolete since Unity 6.4 and a compile error since 6.5.
+// GetEntityId() is available from Unity 6.3 (6000.3).
+
+#if UNITY_6000_3_OR_NEWER
+using InstanceId = UnityEngine.EntityId;
+#else
+using InstanceId = System.Int32;
+#endif
+
 namespace DebugLogRecorders {
 public class DebugLogRecorder : ILogHandler
 {
     // CAUTION:
-    // GetInstanceID() is obsolete since Unity 6.4 and a compile error since 6.5.
-    // GetEntityId() is available from Unity 6.3 (6000.3).
-
-    // CAUTION:
     // Some string-based APIs are required because classes may be generated dynamically.
 
-    private const int DefaultMaxHistoryPerClass = 20;
+    private const int DefaultMaxHistoryPerClass    = 50;
+    private const int DefaultMaxHistoryPerInstance = 50;
+    private const int DefaultMaxInstances          = 256;
 
-    private static int _maxHistoryPerClass = DefaultMaxHistoryPerClass;
+    private static int _maxHistoryPerClass    = DefaultMaxHistoryPerClass;
+    private static int _maxHistoryPerInstance = DefaultMaxHistoryPerInstance;
+    private static int _maxInstances          = DefaultMaxInstances;
 
     public static int MaxHistoryPerClass
     {
         get => _maxHistoryPerClass;
         set
         {
-            lock (HistoryByClass)
+            lock (Lock)
             {
                 _maxHistoryPerClass = Math.Max(1, value);
 
                 foreach (var queue in HistoryByClass.Values)
                 {
-                    while (queue.Count > _maxHistoryPerClass)
-                    {
-                        queue.Dequeue();
-                    }
+                    Trim(queue, _maxHistoryPerClass);
+                }
+            }
+        }
+    }
+
+    public static int MaxHistoryPerInstance
+    {
+        get => _maxHistoryPerInstance;
+        set
+        {
+            lock (Lock)
+            {
+                _maxHistoryPerInstance = Math.Max(1, value);
+
+                foreach (var history in InstanceOrder)
+                {
+                    Trim(history.Entries, _maxHistoryPerInstance);
+                }
+            }
+        }
+    }
+
+    public static int MaxInstances
+    {
+        get => _maxInstances;
+        set
+        {
+            lock (Lock)
+            {
+                _maxInstances = Math.Max(1, value);
+
+                while (InstanceOrder.Count > _maxInstances)
+                {
+                    HistoryByInstance.Remove(InstanceOrder.Last.Value.Id);
+                    InstanceOrder.RemoveLast();
                 }
             }
         }
@@ -43,22 +85,23 @@ public class DebugLogRecorder : ILogHandler
 
     public struct LogEntry
     {
-        public DateTime  Timestamp;
-        public LogType   LogType;
-        #if UNITY_6000_3_OR_NEWER
-        public EntityId? InstanceId;
-        #else
-        public int?      InstanceId;
-        #endif
-        public string    InstanceName;
-        public string    Message;
+        public DateTime    Timestamp;
+        public LogType     LogType;
+        public InstanceId? InstanceId;
+        public string      InstanceName;
+        public string      Message;
     }
 
-    // NOTE:
-    // C# does not allow an indexer (this[...]) on a static class or as a static member.
-    // So an API like DebugLogRecorder[key] is not possible.
+    private sealed class InstanceHistory
+    {
+        public          InstanceId      Id;
+        public readonly Queue<LogEntry> Entries = new();
+    }
 
-    private static readonly Dictionary<string, Queue<LogEntry>> HistoryByClass = new();
+    private static readonly object                                                  Lock              = new();
+    private static readonly Dictionary<string, Queue<LogEntry>>                     HistoryByClass    = new();
+    private static readonly Dictionary<InstanceId, LinkedListNode<InstanceHistory>> HistoryByInstance = new();
+    private static readonly LinkedList<InstanceHistory>                             InstanceOrder     = new();
 
     private static ILogHandler _defaultLogHandler;
 
@@ -101,24 +144,16 @@ public class DebugLogRecorder : ILogHandler
     [HideInCallstack]
     private static void Record(LogType logType, UnityEngine.Object context, string message)
     {
-        string    className;
-        #if UNITY_6000_3_OR_NEWER
-        EntityId? instanceId = null;
-        #else
-        int?      instanceId = null;
-        #endif
-        string    instanceName = null;
+        string      className;
+        InstanceId? instanceId   = null;
+        string      instanceName = null;
 
         // NOTE:
         // When called like Debug.Log(message:msg, context:this)
         if (context != null)
         {
             className    = context.GetType().Name;
-            #if UNITY_6000_3_OR_NEWER
-            instanceId   = context.GetEntityId();
-            #else
-            instanceId   = context.GetInstanceID();
-            #endif
+            instanceId   = GetInstanceId(context);
             instanceName = context.name;
         }
         // NOTE:
@@ -128,30 +163,96 @@ public class DebugLogRecorder : ILogHandler
             className = FindCallerClassName();
         }
 
-        lock (HistoryByClass)
+        var entry = new LogEntry
+        {
+            Timestamp    = DateTime.Now,
+            LogType      = logType,
+            InstanceId   = instanceId,
+            InstanceName = instanceName,
+            Message      = message
+        };
+
+        lock (Lock)
         {
             var queue = GetOrCreateQueue(className);
 
-            if (queue.Count >= _maxHistoryPerClass)
+            Enqueue(queue, entry, _maxHistoryPerClass);
+
+            if (instanceId.HasValue)
             {
-                queue.Dequeue();
+                Enqueue(GetOrAddInstanceQueue(instanceId.Value), entry, _maxHistoryPerInstance);
+            }
+        }
+    }
+
+    private static InstanceId GetInstanceId(UnityEngine.Object instance)
+    {
+        #if UNITY_6000_3_OR_NEWER
+        return instance.GetEntityId();
+        #else
+        return instance.GetInstanceID();
+        #endif
+    }
+
+    private static Queue<LogEntry> GetOrAddInstanceQueue(InstanceId instanceId)
+    {
+        // CAUTION:
+        // Must be called inside lock.
+
+        if (HistoryByInstance.TryGetValue(instanceId, out var node))
+        {
+            if (node != InstanceOrder.First)
+            {
+                InstanceOrder.Remove(node);
+                InstanceOrder.AddFirst(node);
             }
 
-            queue.Enqueue(new LogEntry
-            {
-                Timestamp    = DateTime.Now,
-                LogType      = logType,
-                InstanceId   = instanceId,
-                InstanceName = instanceName,
-                Message      = message
-            });
+            return node.Value.Entries;
+        }
+
+        if (InstanceOrder.Count >= _maxInstances)
+        {
+            // NOTE:
+            // Reuses the least recently logged one to avoid allocation.
+
+            node = InstanceOrder.Last;
+
+            InstanceOrder.RemoveLast();
+            HistoryByInstance.Remove(node.Value.Id);
+
+            node.Value.Entries.Clear();
+        }
+        else
+        {
+            node = new LinkedListNode<InstanceHistory>(new InstanceHistory());
+        }
+
+        node.Value.Id = instanceId;
+
+        InstanceOrder.AddFirst(node);
+        HistoryByInstance[instanceId] = node;
+
+        return node.Value.Entries;
+    }
+
+    private static void Enqueue(Queue<LogEntry> queue, in LogEntry entry, int maxCount)
+    {
+        Trim(queue, maxCount - 1);
+        queue.Enqueue(entry);
+    }
+
+    private static void Trim(Queue<LogEntry> queue, int maxCount)
+    {
+        while (queue.Count > maxCount)
+        {
+            queue.Dequeue();
         }
     }
 
     private static Queue<LogEntry> GetOrCreateQueue(string className)
     {
         // CAUTION:
-        // The caller must hold the lock on HistoryByClass.
+        // Must be called inside lock.
 
         if (!HistoryByClass.TryGetValue(className, out var queue))
         {
@@ -202,7 +303,7 @@ public class DebugLogRecorder : ILogHandler
 
     public static void Register(string className)
     {
-        lock (HistoryByClass)
+        lock (Lock)
         {
             GetOrCreateQueue(className);
         }
@@ -212,7 +313,7 @@ public class DebugLogRecorder : ILogHandler
 
     public static bool Unregister(string className)
     {
-        lock (HistoryByClass)
+        lock (Lock)
         {
             return HistoryByClass.Remove(className);
         }
@@ -227,7 +328,12 @@ public class DebugLogRecorder : ILogHandler
         // A class may have no logs yet, but it may log later.
         // A debug feature should throw as few exceptions as possible.
 
-        lock (HistoryByClass)
+        if (className == null)
+        {
+            return Array.Empty<LogEntry>();
+        }
+
+        lock (Lock)
         {
             return HistoryByClass.TryGetValue(className, out var queue)
                   ? queue.ToArray() // To prevent InvalidOperationException caused by Debug.Log in another thread.
@@ -237,7 +343,7 @@ public class DebugLogRecorder : ILogHandler
 
     public static IReadOnlyCollection<string> GetClassNames()
     {
-        lock (HistoryByClass)
+        lock (Lock)
         {
             return HistoryByClass.Count > 0 ? new List<string>(HistoryByClass.Keys)
                                             : Array.Empty<string>();
@@ -246,13 +352,73 @@ public class DebugLogRecorder : ILogHandler
 
     public static IReadOnlyDictionary<string, IReadOnlyCollection<LogEntry>> GetAllHistory()
     {
-        lock (HistoryByClass)
+        lock (Lock)
         {
             var snapshot = new Dictionary<string, IReadOnlyCollection<LogEntry>>(HistoryByClass.Count);
 
             foreach (var (className, queue) in HistoryByClass)
             {
                 snapshot[className] = queue.ToArray();
+            }
+
+            return snapshot;
+        }
+    }
+
+    // NOTE:
+    // Only logs with context are recorded per instance.
+    // The instance is the context itself.
+    // So Debug.Log(msg, gameObject) is recorded under the GameObject, not under the component.
+
+    public static IReadOnlyCollection<LogEntry> GetHistory(UnityEngine.Object instance)
+    {
+        // NOTE:
+        // "is null" is used instead of "== null" so that
+        // the history of a destroyed instance is still available.
+
+        return instance is null ? Array.Empty<LogEntry>()
+                                : GetHistory(GetInstanceId(instance));
+    }
+
+    public static IReadOnlyCollection<LogEntry> GetHistory(InstanceId instanceId)
+    {
+        lock (Lock)
+        {
+            return HistoryByInstance.TryGetValue(instanceId, out var node)
+                  ? node.Value.Entries.ToArray()
+                  : Array.Empty<LogEntry>();
+        }
+    }
+
+    public static IReadOnlyCollection<InstanceId> GetInstanceIds()
+    {
+        lock (Lock)
+        {
+            if (InstanceOrder.Count == 0)
+            {
+                return Array.Empty<InstanceId>();
+            }
+
+            var instanceIds = new List<InstanceId>(InstanceOrder.Count);
+
+            foreach (var history in InstanceOrder)
+            {
+                instanceIds.Add(history.Id);
+            }
+
+            return instanceIds;
+        }
+    }
+
+    public static IReadOnlyDictionary<InstanceId, IReadOnlyCollection<LogEntry>> GetAllInstanceHistory()
+    {
+        lock (Lock)
+        {
+            var snapshot = new Dictionary<InstanceId, IReadOnlyCollection<LogEntry>>(InstanceOrder.Count);
+
+            foreach (var history in InstanceOrder)
+            {
+                snapshot[history.Id] = history.Entries.ToArray();
             }
 
             return snapshot;
