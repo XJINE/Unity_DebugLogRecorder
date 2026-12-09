@@ -14,7 +14,7 @@ public class SampleA : MonoBehaviour
 
         Debug.Log("instance method");
         Debug.Log("explicit context", this);
-        Debug.LogWarning(Time.frameCount >= 0 ? "ternary a" : "ternary b");
+        Debug.LogWarning(0 <= Time.frameCount ? "ternary a" : "ternary b");
         Debug.LogFormat("format {0}", Time.frameCount);
         Debug.LogAssertion("assert message");
 

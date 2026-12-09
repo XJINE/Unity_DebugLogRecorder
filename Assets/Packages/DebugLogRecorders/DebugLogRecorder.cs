@@ -74,7 +74,7 @@ public class DebugLogRecorder : ILogHandler
             {
                 _maxInstances = Math.Max(1, value);
 
-                while (InstanceOrder.Count > _maxInstances)
+                while (_maxInstances < InstanceOrder.Count)
                 {
                     HistoryByInstance.Remove(InstanceOrder.Last.Value.Id);
                     InstanceOrder.RemoveLast();
@@ -95,6 +95,7 @@ public class DebugLogRecorder : ILogHandler
     private sealed class InstanceHistory
     {
         public          InstanceId      Id;
+        public          string          ClassName;
         public readonly Queue<LogEntry> Entries = new();
     }
 
@@ -180,7 +181,7 @@ public class DebugLogRecorder : ILogHandler
 
             if (instanceId.HasValue)
             {
-                Enqueue(GetOrAddInstanceQueue(instanceId.Value), entry, _maxHistoryPerInstance);
+                Enqueue(GetOrAddInstanceQueue(instanceId.Value, className), entry, _maxHistoryPerInstance);
             }
         }
     }
@@ -194,7 +195,7 @@ public class DebugLogRecorder : ILogHandler
         #endif
     }
 
-    private static Queue<LogEntry> GetOrAddInstanceQueue(InstanceId instanceId)
+    private static Queue<LogEntry> GetOrAddInstanceQueue(InstanceId instanceId, string className)
     {
         // CAUTION:
         // Must be called inside lock.
@@ -210,7 +211,7 @@ public class DebugLogRecorder : ILogHandler
             return node.Value.Entries;
         }
 
-        if (InstanceOrder.Count >= _maxInstances)
+        if (_maxInstances <= InstanceOrder.Count)
         {
             // NOTE:
             // Reuses the least recently logged one to avoid allocation.
@@ -227,7 +228,8 @@ public class DebugLogRecorder : ILogHandler
             node = new LinkedListNode<InstanceHistory>(new InstanceHistory());
         }
 
-        node.Value.Id = instanceId;
+        node.Value.Id        = instanceId;
+        node.Value.ClassName = className;
 
         InstanceOrder.AddFirst(node);
         HistoryByInstance[instanceId] = node;
@@ -243,7 +245,7 @@ public class DebugLogRecorder : ILogHandler
 
     private static void Trim(Queue<LogEntry> queue, int maxCount)
     {
-        while (queue.Count > maxCount)
+        while (maxCount < queue.Count)
         {
             queue.Dequeue();
         }
@@ -313,9 +315,35 @@ public class DebugLogRecorder : ILogHandler
 
     public static bool Unregister(string className)
     {
+        // NOTE:
+        // Also removes the history of instances of the class,
+        // so that no logs of an unregistered class remain.
+
+        if (className == null)
+        {
+            return false;
+        }
+
         lock (Lock)
         {
-            return HistoryByClass.Remove(className);
+            var removed = HistoryByClass.Remove(className);
+
+            var node = InstanceOrder.First;
+            while (node != null)
+            {
+                var next = node.Next;
+
+                if (node.Value.ClassName == className)
+                {
+                    InstanceOrder.Remove(node);
+                    HistoryByInstance.Remove(node.Value.Id);
+                    removed = true;
+                }
+
+                node = next;
+            }
+
+            return removed;
         }
     }
 
@@ -345,7 +373,7 @@ public class DebugLogRecorder : ILogHandler
     {
         lock (Lock)
         {
-            return HistoryByClass.Count > 0 ? new List<string>(HistoryByClass.Keys)
+            return 0 < HistoryByClass.Count ? new List<string>(HistoryByClass.Keys)
                                             : Array.Empty<string>();
         }
     }
