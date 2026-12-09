@@ -438,6 +438,31 @@ public class DebugLogRecorder : ILogHandler
         }
     }
 
+    public static IReadOnlyCollection<InstanceId> GetInstanceIds<T>() => GetInstanceIds(typeof(T).Name);
+
+    public static IReadOnlyCollection<InstanceId> GetInstanceIds(string className)
+    {
+        if (className == null)
+        {
+            return Array.Empty<InstanceId>();
+        }
+
+        lock (Lock)
+        {
+            List<InstanceId> instanceIds = null;
+
+            foreach (var history in InstanceOrder)
+            {
+                if (history.ClassName == className)
+                {
+                    (instanceIds ??= new List<InstanceId>()).Add(history.Id);
+                }
+            }
+
+            return instanceIds ?? (IReadOnlyCollection<InstanceId>)Array.Empty<InstanceId>();
+        }
+    }
+
     public static IReadOnlyDictionary<InstanceId, IReadOnlyCollection<LogEntry>> GetAllInstanceHistory()
     {
         lock (Lock)
